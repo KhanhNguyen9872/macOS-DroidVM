@@ -57,8 +57,52 @@ jobs:
         working-directory: ws
         run: |
           python3 scripts/product.py kernel
+          echo "=== CHECK ASSYM.S ==="
+          grep -n "BOOTSTRAP_TABLE_BYTES" out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s || true
+          echo "=== REBUILD START.O WITHOUT CCACHE ==="
+          rm -f out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/start.o \
+                out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/genassym.o \
+                out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s
+          MACOS_CCACHE="" bash k27/build-kernel27.sh
+          grep -n "BOOTSTRAP_TABLE_BYTES" out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s
           python3 scripts/product.py kexts
           python3 scripts/product.py kc
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          buf = Path("out/k27/kc-k27.bin").read_bytes()
+          o = 32
+          _, _, _, _, nc, _, _, _ = struct.unpack_from("<IIIIIIII", buf, 0)
+          kfoff = None
+          for _ in range(nc):
+              cmd, sz = struct.unpack_from("<II", buf, o)
+              if cmd == 0x80000035:
+                  _, fo, eoff, _ = struct.unpack_from("<QQII", buf, o + 8)
+                  if buf[o+eoff:buf.index(b"\0", o+eoff)] == b"com.apple.kernel":
+                      kfoff = fo; break
+              o += sz
+          ko = kfoff + 32
+          _, _, _, _, knc, _, _, _ = struct.unpack_from("<IIIIIIII", buf, kfoff)
+          ksegs, sfc = [], None
+          for _ in range(knc):
+              cmd, sz = struct.unpack_from("<II", buf, ko)
+              if cmd == 0x19:
+                  vm, vmsz, fo, fsz = struct.unpack_from("<QQQQ", buf, ko + 24)
+                  ksegs.append((vm, fo, fsz))
+              elif cmd == 2:
+                  symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", buf, ko + 8)
+                  for i in range(nsyms):
+                      sx, _, _, _, nv = struct.unpack_from("<IBBHQ", buf, symoff + i * 16)
+                      if sx < strsize and nv and buf[stroff+sx:buf.index(b"\0", stroff+sx)] == b"_start_first_cpu":
+                          sfc = nv; break
+              ko += sz
+          fo = next(fo + (sfc - vm) for vm, fo, fsz in ksegs if vm <= sfc < vm + fsz)
+          fn = buf[fo:fo+1024]
+          has_mov34 = struct.pack("<I", 0xd2800442) in fn
+          has_add34 = struct.pack("<I", 0x91408b20) in fn
+          print(f"VERIFY kc-k27.bin _start_first_cpu: mov_x2_34={has_mov34} add_x0_x25_34={has_add34}")
+          assert has_mov34 and has_add34, "start.s STILL NOT COMPILED WITH BOOTSTRAP_TABLE_BYTES=34!"
+          PY
           sha256sum out/k27/kc-k27.bin
           CI_BLOB_CHUNK=100G scripts/ci-blob.sh pack "$RUNNER_TEMP/kc/kc.tar.zst.enc" . out/k27/kc-k27.bin
           ccache -s
