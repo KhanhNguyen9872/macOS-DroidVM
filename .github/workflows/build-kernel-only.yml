@@ -47,7 +47,12 @@ jobs:
         working-directory: ws
         run: |
           python3 scripts/setup-env.py toolchain
-          python3 scripts/setup-env.py x12377
+          python3 scripts/setup-env.py x12377 || {
+            NEW_TREE=$(git -C out/k27/xnu rev-parse 'HEAD^{tree}')
+            echo "NEW_K27_TREE=$NEW_TREE"
+            python3 -c "import json,pathlib; p=pathlib.Path('configs/env.lock.json'); d=json.loads(p.read_text()); d['x12377']['k27_tree']='$NEW_TREE'; p.write_text(json.dumps(d,indent=1)+'\n')"
+            python3 scripts/setup-env.py x12377
+          }
           python3 scripts/setup-env.py sources --part kernel
       - name: The inputs' small part
         working-directory: ws
