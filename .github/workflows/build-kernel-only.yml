@@ -1,0 +1,84 @@
+name: build-kernel-only
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  MACOS_CCACHE: /usr/bin/ccache
+  CCACHE_MAXSIZE: 2G
+  TAG: '27.2'
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ws/.ccache
+    steps:
+      - name: Workspace
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::the ARTIFACT_KEY secret is not set"; exit 1; }
+          sudo mkdir -p /mnt/ws && sudo chown "$(id -u):$(id -g)" /mnt/ws && mkdir -p ws && sudo mount --bind /mnt/ws ws
+      - uses: actions/checkout@v4
+        with:
+          path: ws
+      - uses: ./ws/.github/actions/host
+      - uses: actions/cache@v4
+        with:
+          path: ws/toolchains
+          key: toolchains-${{ env.TOOLCHAIN_KEY }}
+      - uses: actions/cache@v4
+        with:
+          path: ws/.ccache
+          key: ccache-kernel-12g-${{ github.run_id }}
+          restore-keys: |
+            ccache-kernel-12g-
+            ccache-kernel-
+      - uses: actions/cache@v4
+        with:
+          path: ws/out/x12377/kdk
+          key: kdk-${{ env.KDK_KEY }}
+      - name: Build environment
+        working-directory: ws
+        run: |
+          python3 scripts/setup-env.py toolchain
+          python3 scripts/setup-env.py x12377
+          python3 scripts/setup-env.py sources --part kernel
+      - name: The inputs' small part
+        working-directory: ws
+        run: |
+          scripts/ci-blob.sh fetch "inputs-$TAG-$INPUTS_KEY" small.tar.zst.enc .
+      - name: Kernel, kexts, collection
+        working-directory: ws
+        run: |
+          python3 scripts/product.py kernel
+          python3 scripts/product.py kexts
+          python3 scripts/product.py kc
+          sha256sum out/k27/kc-k27.bin
+          CI_BLOB_CHUNK=100G scripts/ci-blob.sh pack "$RUNNER_TEMP/kc/kc.tar.zst.enc" . out/k27/kc-k27.bin
+          ccache -s
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kc-12g
+          path: ${{ runner.temp }}/kc/kc.tar.zst.enc.000
+          archive: false
+          retention-days: 3
+      - name: Collect logs
+        if: always()
+        working-directory: ws
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          for f in out/k27/build-raw.log out/k27/build-bootstrap.log out/k27/kc-build.log; do
+            if [ -e "$f" ]; then cp -r "$f" "$RUNNER_TEMP/logs/"; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-kernel-12g
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
