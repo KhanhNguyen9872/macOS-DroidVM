@@ -103,10 +103,10 @@ jobs:
               ko += sz
           fo = next(fo + (sfc - vm) for vm, fo, fsz in ksegs if vm <= sfc < vm + fsz)
           fn = buf[fo:fo+1024]
-          has_mov34 = struct.pack("<I", 0xd2800442) in fn
-          has_add34 = struct.pack("<I", 0x91408b20) in fn
-          print(f"VERIFY kc-k27.bin _start_first_cpu: mov_x2_34={has_mov34} add_x0_x25_34={has_add34}")
-          assert has_mov34 and has_add34, "start.s STILL NOT COMPILED WITH BOOTSTRAP_TABLE_BYTES=34!"
+          has_mov40 = struct.pack("<I", 0xd2800502) in fn
+          has_add40 = struct.pack("<I", 0x9140a320) in fn
+          print(f"VERIFY kc-k27.bin _start_first_cpu: mov_x2_40={has_mov40} add_x0_x25_40={has_add40}")
+          assert has_mov40 and has_add40, "start.s STILL NOT COMPILED WITH BOOTSTRAP_TABLE_BYTES=40!"
           PY
           sha256sum out/k27/kc-k27.bin
           CI_BLOB_CHUNK=100G scripts/ci-blob.sh pack "$RUNNER_TEMP/kc/kc.tar.zst.enc" . out/k27/kc-k27.bin
