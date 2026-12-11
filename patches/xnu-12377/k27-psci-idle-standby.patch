@@ -1,0 +1,113 @@
+From 877d932a5aaf2958e26146ddeea2608d2a93f1a3 Mon Sep 17 00:00:00 2001
+From: KhanhNguyen9872 <khanhnguyen9872@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:30:18 +0700
+Subject: [PATCH] k27: use PSCI CPU_SUSPEND standby idle on Gunyah to avoid
+ host WALT pin/overheat
+
+---
+ osfmk/arm64/cpu.c | 75 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index d10d7a1..ca5d4c1 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -165,6 +165,43 @@ static uint32_t idle_proximate_io_wfe_masked = 0;
+ #endif
+ uint32_t idle_wfe_poll = IDLE_WFE_POLL_DEFAULT;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * Gunyah keeps a vCPU stopped in bare WFI inside the hypervisor without returning the host
++ * thread to Linux sleep, so host WALT holds clusters at peak clocks even when macOS is idle.
++ * PSCI CPU_SUSPEND with standby power_state (0x04000000, StateType=0, no arch context loss)
++ * blocks the vCPU in Gunyah and returns the host core to Linux sleep (same idle path used by
++ * Windows ARM64 via edk2-gunyah _LPI). Boot-arg idle-psci=0 restores bare WFI; unsupported
++ * hypervisors automatically fall back to WFI on the first non-zero PSCI return.
++ */
++static uint32_t idle_psci_suspend = 1;
++static uint32_t idle_psci_state = 0x04000000U;
++static uint32_t idle_psci_conduit = 1; /* 1 = hvc, 2 = smc */
++
++static __attribute__((noinline)) int64_t
++virt_psci_cpu_suspend(uint32_t power_state, uint32_t conduit)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000001ULL; /* PSCI_0_2_FN64_CPU_SUSPEND */
++	register uint64_t x1 __asm__("x1") = (uint64_t)power_state;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	if (conduit == 2) {
++		__asm__ volatile("smc #0"
++		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++		    :
++		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	} else {
++		__asm__ volatile("hvc #0"
++		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++		    :
++		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	}
++	return (int64_t)x0;
++}
++#endif
++
+ /* bring-up (pc-sample): the idle loop's WFI and its blocking time, summed over all CPUs */
+ uint64_t virt_idle_entries, virt_wfi_entries, virt_wfi_ticks;
+ /* bring-up (pc-sample): how each cpu_idle() entry leaves - 0 disallowed, 1 WFE-recommendation, 2 proximate timer, 3 WFI */
+@@ -645,7 +682,21 @@ cpu_idle(void)
+ 			os_atomic_inc(&virt_wfi_entries, relaxed);
+ 			os_atomic_inc(&virt_idle_entries, relaxed);
+ 			os_atomic_inc(&virt_idle_exit[3], relaxed);
+-#if HAS_RETENTION_STATE
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			if (__probable(idle_psci_suspend != 0)) {
++				int64_t psci_ret = virt_psci_cpu_suspend(idle_psci_state, idle_psci_conduit);
++				if (__improbable(psci_ret != 0)) {
++					if (idle_psci_state != 0 && virt_psci_cpu_suspend(0, idle_psci_conduit) == 0) {
++						idle_psci_state = 0;
++					} else {
++						idle_psci_suspend = 0;
++						__builtin_arm_wfi();
++					}
++				}
++			} else {
++				__builtin_arm_wfi();
++			}
++#elif HAS_RETENTION_STATE
+ 			arm64_retention_wfi();
+ #else
+ 			__builtin_arm_wfi();
+@@ -1247,6 +1298,28 @@ cpu_machine_idle_init(boolean_t from_boot)
+ 		if (PE_parse_boot_argn("idle-wfe", &idle_wfe, sizeof(idle_wfe))) {
+ 			idle_wfe_poll = idle_wfe != 0;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		uint32_t idle_psci = 1;
++		if (PE_parse_boot_argn("idle-psci", &idle_psci, sizeof(idle_psci))) {
++			idle_psci_suspend = idle_psci != 0;
++		}
++		uint32_t idle_psci_arg = 0;
++		if (PE_parse_boot_argn("idle-psci-state", &idle_psci_arg, sizeof(idle_psci_arg))) {
++			idle_psci_state = idle_psci_arg;
++		}
++		DTEntry psci_entry = NULL;
++		if (SecureDTLookupEntry(NULL, "/psci", &psci_entry) == kSuccess) {
++			unsigned int psci_size = 0;
++			const void *psci_prop = NULL;
++			if (SecureDTGetProperty(psci_entry, "method", &psci_prop, &psci_size) == kSuccess &&
++			    psci_prop != NULL && psci_size >= 3) {
++				const char *m = (const char *)psci_prop;
++				if (m[0] == 's' && m[1] == 'm' && m[2] == 'c') {
++					idle_psci_conduit = 2;
++				}
++			}
++		}
++#endif
+ 
+ 		// bits 7..0 give the wfi type
+ 		switch (wfi & 0xff) {
+-- 
+2.56.1.windows.1
+
