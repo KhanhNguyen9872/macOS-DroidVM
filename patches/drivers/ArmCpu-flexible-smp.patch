@@ -1,17 +1,18 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 0ec9fde..1eb09e7 100644
+index 0ec9fde..f2bd5d9 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -12,7 +12,7 @@
+@@ -12,7 +12,8 @@
  extern "C" void rtclock_intr (unsigned int);
  // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
  extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
 -extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
-+extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], CpuDataEntries[], const_boot_args[];
++extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], CpuDataEntries[], const_boot_args[], bootstrap_pagetables[];
++extern "C" uint64_t cpu_ttep;
  extern "C" kern_return_t processor_start (processor_t);
  extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
  extern "C" void thread_deallocate (thread_t);
-@@ -43,7 +43,8 @@ volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_c
+@@ -43,7 +44,8 @@ volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_c
  volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
  // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
  volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
@@ -21,7 +22,7 @@ index 0ec9fde..1eb09e7 100644
  }
  
  #define ARMCPU_SMP_SLOTS 8
-@@ -198,6 +199,41 @@ volatile uint64_t armcpu_spi_unhandled = 0;
+@@ -198,6 +200,41 @@ volatile uint64_t armcpu_spi_unhandled = 0;
  volatile uint32_t armcpu_spi_unhandled_id = 0;
  }
  
@@ -63,7 +64,7 @@ index 0ec9fde..1eb09e7 100644
  IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
  {
    OSData *type = OSDynamicCast (OSData, provider->getProperty ("device_type"));
-@@ -209,12 +245,22 @@ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+@@ -209,12 +246,22 @@ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
      return nullptr;
    }
    memcpy (&id, reg->getBytesNoCopy (), sizeof (id));
@@ -88,7 +89,7 @@ index 0ec9fde..1eb09e7 100644
    }
    return IOCPU::probe (provider, score);
  }
-@@ -259,10 +305,28 @@ bool ArmCpu::mapGic (void)
+@@ -259,10 +306,28 @@ bool ArmCpu::mapGic (void)
        return false;
      }
    }
@@ -119,7 +120,7 @@ index 0ec9fde..1eb09e7 100644
    if (!distMemory || !rdMemory) {
      return false;
    }
-@@ -276,7 +340,7 @@ bool ArmCpu::mapGic (void)
+@@ -276,7 +341,7 @@ bool ArmCpu::mapGic (void)
      return false;
    }
    redistBase = static_cast<uintptr_t> (redistributors->getVirtualAddress ());
@@ -128,7 +129,7 @@ index 0ec9fde..1eb09e7 100644
    gDistMap = distributor;
    gRedistMap = redistributors;
    gDist = dist;
-@@ -470,6 +534,8 @@ bool ArmCpu::start (IOService *provider)
+@@ -470,6 +535,8 @@ bool ArmCpu::start (IOService *provider)
    }
    gController = controller;
    // processor_boot() already invoked initCPU(true) through cpu_start().
@@ -137,31 +138,51 @@ index 0ec9fde..1eb09e7 100644
    registerService ();
    __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
    drainPending ();
-@@ -541,9 +607,18 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
+@@ -497,12 +564,15 @@ bool ArmCpu::finishSecondary (void)
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+   info.cluster_type = ml_get_boot_cluster_type ();
+   info.powergate_latency = kArmCpuIdleLatencyNs;   // see the boot CPU's note
++  // XNU 12377 calls processor_boot() -> cpu_start() -> startCPU() inside ml_processor_register().
++  // Initialize CPU number, state, and step BEFORE registration so a fast secondary core is never
++  // overwritten back to Uninitalized after initCPU() sets kIOCPUStateRunning.
++  setCPUNumber (info.log_id);
++  setCPUState (kIOCPUStateUninitalized);
++  armcpu_smp_step[logicalId] = 2;
+   perfmon_interrupt_handler_func pmi = nullptr;
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
+-  setCPUNumber (info.log_id);
+-  armcpu_smp_step[logicalId] = 2;
+-  setCPUState (kIOCPUStateUninitalized);
+   registerService ();
+   startSecondary ();
+   return true;
+@@ -541,9 +611,14 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
  void ArmCpu::startThread (void *argument, wait_result_t)
  {
    ArmCpu *self = static_cast<ArmCpu *> (argument);
-+  if (self->logicalId > 1) {
-+    IOSleep ((self->logicalId - 1) * 30);
-+  }
-   armcpu_smp_step[self->logicalId] = 3;
-+  self->IORegistryEntry::setProperty ("DroidVM-SMP-AffInfo", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_aff_info[self->logicalId])), 32);
-   // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
+-  armcpu_smp_step[self->logicalId] = 3;
+-  // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
 -  processor_start (self->machProcessor);
-+  kern_return_t prc = processor_start (self->machProcessor);
++  // XNU 12377 already started this core inside ml_processor_register() -> processor_boot().
++  // Publish its true bring-up telemetry after allowing time for PSCI CPU_ON -> initCPU().
++  IOSleep (1000);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-AffInfo", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_aff_info[self->logicalId])), 32);
 +  self->IORegistryEntry::setProperty ("DroidVM-SMP-Step", static_cast<uint64_t> (armcpu_smp_step[self->logicalId]), 32);
 +  self->IORegistryEntry::setProperty ("DroidVM-SMP-Fail", static_cast<uint64_t> (armcpu_smp_fail[self->logicalId]), 32);
 +  self->IORegistryEntry::setProperty ("DroidVM-SMP-PSCI-RC", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_psci_rc[self->logicalId])), 32);
 +  self->IORegistryEntry::setProperty ("DroidVM-SMP-SeenMPIDR", static_cast<uint64_t> (armcpu_smp_seen_mpidr[self->logicalId]), 32);
-+  self->IORegistryEntry::setProperty ("DroidVM-SMP-StartRC", static_cast<uint64_t> (static_cast<uint32_t> (prc)), 32);
    thread_terminate (current_thread ());
  }
  
-@@ -831,6 +906,7 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+@@ -831,7 +906,10 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
    uint64_t entry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
    cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
    cleanToMemory (ResetHandlerData, 0x1000);
 +  cleanToMemory (CpuDataEntries, 0x1000);
    cleanToMemory (const_boot_args, 0x1000);
++  cleanToMemory (&cpu_ttep, 0x100);              // read with MMU off in common_start before MSR TTBR1_EL1
++  cleanToMemory (bootstrap_pagetables, 0x28000); // 40-page TTBR0/V=P bootstrap pool read before MMU enable
    armcpu_smp_step[logicalId] = 4;
    int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
