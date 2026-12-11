@@ -132,8 +132,8 @@ index 0ec9fde..1eb09e7 100644
    }
    gController = controller;
    // processor_boot() already invoked initCPU(true) through cpu_start().
-+  setProperty ("DroidVM-PresentCPUs", static_cast<uint64_t> (armcpu_present_cpus), 32);
-+  setProperty ("DroidVM-GICR-Size", static_cast<uint64_t> (redistSize), 64);
++  IORegistryEntry::setProperty ("DroidVM-PresentCPUs", static_cast<uint64_t> (armcpu_present_cpus), 32);
++  IORegistryEntry::setProperty ("DroidVM-GICR-Size", static_cast<uint64_t> (redistSize), 64);
    registerService ();
    __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
    drainPending ();
@@ -145,15 +145,15 @@ index 0ec9fde..1eb09e7 100644
 +    IOSleep ((self->logicalId - 1) * 30);
 +  }
    armcpu_smp_step[self->logicalId] = 3;
-+  self->setProperty ("DroidVM-SMP-AffInfo", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_aff_info[self->logicalId])), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-AffInfo", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_aff_info[self->logicalId])), 32);
    // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
 -  processor_start (self->machProcessor);
 +  kern_return_t prc = processor_start (self->machProcessor);
-+  self->setProperty ("DroidVM-SMP-Step", static_cast<uint64_t> (armcpu_smp_step[self->logicalId]), 32);
-+  self->setProperty ("DroidVM-SMP-Fail", static_cast<uint64_t> (armcpu_smp_fail[self->logicalId]), 32);
-+  self->setProperty ("DroidVM-SMP-PSCI-RC", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_psci_rc[self->logicalId])), 32);
-+  self->setProperty ("DroidVM-SMP-SeenMPIDR", static_cast<uint64_t> (armcpu_smp_seen_mpidr[self->logicalId]), 32);
-+  self->setProperty ("DroidVM-SMP-StartRC", static_cast<uint64_t> (static_cast<uint32_t> (prc)), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-Step", static_cast<uint64_t> (armcpu_smp_step[self->logicalId]), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-Fail", static_cast<uint64_t> (armcpu_smp_fail[self->logicalId]), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-PSCI-RC", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_psci_rc[self->logicalId])), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-SeenMPIDR", static_cast<uint64_t> (armcpu_smp_seen_mpidr[self->logicalId]), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-StartRC", static_cast<uint64_t> (static_cast<uint32_t> (prc)), 32);
    thread_terminate (current_thread ());
  }
  
