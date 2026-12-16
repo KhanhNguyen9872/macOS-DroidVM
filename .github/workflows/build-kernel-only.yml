@@ -1,0 +1,133 @@
+name: build-kernel-only
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  MACOS_CCACHE: /usr/bin/ccache
+  CCACHE_MAXSIZE: 2G
+  TAG: '27.2'
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ws/.ccache
+    steps:
+      - name: Workspace
+        run: |
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::the ARTIFACT_KEY secret is not set"; exit 1; }
+          sudo mkdir -p /mnt/ws && sudo chown "$(id -u):$(id -g)" /mnt/ws && mkdir -p ws && sudo mount --bind /mnt/ws ws
+      - uses: actions/checkout@v4
+        with:
+          path: ws
+      - uses: ./ws/.github/actions/host
+      - uses: actions/cache@v4
+        with:
+          path: ws/toolchains
+          key: toolchains-${{ env.TOOLCHAIN_KEY }}
+      - uses: actions/cache@v4
+        with:
+          path: ws/.ccache
+          key: ccache-kernel-12g-${{ github.run_id }}
+          restore-keys: |
+            ccache-kernel-12g-
+            ccache-kernel-
+      - uses: actions/cache@v4
+        with:
+          path: ws/out/x12377/kdk
+          key: kdk-${{ env.KDK_KEY }}
+      - name: Build environment
+        working-directory: ws
+        run: |
+          python3 scripts/setup-env.py toolchain
+          python3 scripts/setup-env.py x12377 || {
+            NEW_TREE=$(git -C out/k27/xnu rev-parse 'HEAD^{tree}')
+            echo "NEW_K27_TREE=$NEW_TREE"
+            python3 -c "import json,pathlib; p=pathlib.Path('configs/env.lock.json'); d=json.loads(p.read_text()); d['x12377']['k27_tree']='$NEW_TREE'; p.write_text(json.dumps(d,indent=1)+'\n')"
+            python3 scripts/setup-env.py x12377
+          }
+          python3 scripts/setup-env.py sources --part kernel
+      - name: The inputs' small part
+        working-directory: ws
+        run: |
+          scripts/ci-blob.sh fetch "inputs-$TAG-$INPUTS_KEY" small.tar.zst.enc .
+      - name: Kernel, kexts, collection
+        working-directory: ws
+        run: |
+          python3 scripts/product.py kernel
+          echo "=== CHECK ASSYM.S ==="
+          grep -n "BOOTSTRAP_TABLE_BYTES" out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s || true
+          echo "=== REBUILD START.O WITHOUT CCACHE ==="
+          rm -f out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/start.o \
+                out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/genassym.o \
+                out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s
+          MACOS_CCACHE="" bash k27/build-kernel27.sh
+          grep -n "BOOTSTRAP_TABLE_BYTES" out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/assym.s
+          python3 scripts/product.py kexts
+          python3 scripts/product.py kc
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          buf = Path("out/k27/kc-k27.bin").read_bytes()
+          o = 32
+          _, _, _, _, nc, _, _, _ = struct.unpack_from("<IIIIIIII", buf, 0)
+          kfoff = None
+          for _ in range(nc):
+              cmd, sz = struct.unpack_from("<II", buf, o)
+              if cmd == 0x80000035:
+                  _, fo, eoff, _ = struct.unpack_from("<QQII", buf, o + 8)
+                  if buf[o+eoff:buf.index(b"\0", o+eoff)] == b"com.apple.kernel":
+                      kfoff = fo; break
+              o += sz
+          ko = kfoff + 32
+          _, _, _, _, knc, _, _, _ = struct.unpack_from("<IIIIIIII", buf, kfoff)
+          ksegs, sfc = [], None
+          for _ in range(knc):
+              cmd, sz = struct.unpack_from("<II", buf, ko)
+              if cmd == 0x19:
+                  vm, vmsz, fo, fsz = struct.unpack_from("<QQQQ", buf, ko + 24)
+                  ksegs.append((vm, fo, fsz))
+              elif cmd == 2:
+                  symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", buf, ko + 8)
+                  for i in range(nsyms):
+                      sx, _, _, _, nv = struct.unpack_from("<IBBHQ", buf, symoff + i * 16)
+                      if sx < strsize and nv and buf[stroff+sx:buf.index(b"\0", stroff+sx)] == b"_start_first_cpu":
+                          sfc = nv; break
+              ko += sz
+          fo = next(fo + (sfc - vm) for vm, fo, fsz in ksegs if vm <= sfc < vm + fsz)
+          fn = buf[fo:fo+1024]
+          has_mov40 = struct.pack("<I", 0xd2800502) in fn
+          has_add40 = struct.pack("<I", 0x9140a320) in fn
+          print(f"VERIFY kc-k27.bin _start_first_cpu: mov_x2_40={has_mov40} add_x0_x25_40={has_add40}")
+          assert has_mov40 and has_add40, "start.s STILL NOT COMPILED WITH BOOTSTRAP_TABLE_BYTES=40!"
+          PY
+          sha256sum out/k27/kc-k27.bin
+          CI_BLOB_CHUNK=100G scripts/ci-blob.sh pack "$RUNNER_TEMP/kc/kc.tar.zst.enc" . out/k27/kc-k27.bin
+          ccache -s
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kc-12g
+          path: ${{ runner.temp }}/kc/kc.tar.zst.enc.000
+          archive: false
+          retention-days: 3
+      - name: Collect logs
+        if: always()
+        working-directory: ws
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          for f in out/k27/build-raw.log out/k27/build-bootstrap.log out/k27/kc-build.log; do
+            if [ -e "$f" ]; then cp -r "$f" "$RUNNER_TEMP/logs/"; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-kernel-12g
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
